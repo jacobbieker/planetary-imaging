@@ -5,7 +5,7 @@ from importlib.metadata import PackageNotFoundError, version
 from loguru import logger as log
 
 try:
-    __version__ = version("ocf-template")
+    __version__ = version("planetary-imaging")
 except PackageNotFoundError:
     __version__ = "v?"
 
