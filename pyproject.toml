@@ -8,7 +8,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "planetary-imaging"
 dynamic = ["version"] # Set automtically using git: https://setuptools-git-versioning.readthedocs.io/en/stable/
-description = ""
+description = "Building pipelines and models for planetary imaging data"
 readme = {file = "README.md", content-type = "text/markdown"}
 requires-python = ">=3.12.0"
 license = {text = "MIT License"}
@@ -40,10 +40,10 @@ dev = [
 
 [project.scripts]
 # Put entrypoints in here
-ocf-template-cli = "ocf_template.main:main"
+planetary-imaging-cli = "planetary_imaging.main:main"
 
 [project.urls]
-repository = "https://github.com/openclimatefix/ocf-template"
+repository = "https://github.com/jacobbieker/planetary-imaging"
 
 [tool.setuptools]
 include-package-data = false
@@ -136,3 +136,24 @@ theme = "classic"
 privacy = [
     "HIDDEN:**.test_*",
 ]
+
+[tool.pixi.workspace]
+channels = ["conda-forge"]
+platforms = ["osx-arm64"]
+
+[tool.pixi.pypi-dependencies]
+planetary-imaging = { path = ".", editable = true }
+
+[tool.pixi.environments]
+default = { solve-group = "default" }
+dev = { features = ["dev"], solve-group = "default" }
+
+[tool.pixi.tasks]
+
+[tool.pixi.dependencies]
+icechunk = ">=2.0.6,<3"
+zarr = ">=3.2.1,<4"
+xarray = ">=2026.4.0,<2027"
+fsspec = ">=2026.6.0,<2027"
+s3fs = ">=2026.6.0,<2027"
+virtualizarr = ">=2.6.2,<3"
