@@ -1,111 +1,144 @@
-"""ConvNeXt building blocks for C3DIR.
+"""ConvNeXt-based encoder-decoder architecture for C3DIR.
 
-Implements DropPath (stochastic depth) and a ConvNeXt block following the
-architecture described in arXiv:2607.16929.
+Uses shared ConvNeXtBlock building block from :mod:`planetary_imaging.nn.blocks`.
 """
 
 from __future__ import annotations
 
-import torch
-import torch.nn as nn
+from torch import Tensor, nn
+
+from planetary_imaging.nn.blocks import ConvNeXtBlock
 
 
-class DropPath(nn.Module):
-    """Stochastic depth via drop-path regularisation.
-
-    During training, entire residual branches are dropped with probability *p*.
-    During evaluation the module acts as an identity.
+class EncoderLevel(nn.Module):
+    """Encoder level consisting of a downsampling layer followed by ConvNeXt blocks.
 
     Args:
-        p: Drop probability in [0, 1].
-    """
-
-    def __init__(self, p: float = 0.0) -> None:
-        super().__init__()
-        self.p = p
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply stochastic depth.
-
-        Args:
-            x: Input tensor of arbitrary shape (leading dimension is batch).
-
-        Returns:
-            The (possibly dropped) tensor, scaled by 1/(1-p) during training.
-        """
-        if not self.training or self.p == 0.0:
-            return x
-        if self.p == 1.0:
-            return torch.zeros_like(x)
-        keep_prob = 1.0 - self.p
-        # Shape: (B, 1, 1, ...) to broadcast over spatial / channel dims.
-        shape = (x.shape[0],) + (1,) * (x.ndim - 1)
-        mask = torch.bernoulli(torch.full(shape, keep_prob, device=x.device, dtype=x.dtype))
-        return x * mask / keep_prob
-
-
-class ConvNeXtBlock(nn.Module):
-    """Single ConvNeXt v2-style block.
-
-    Sequence:
-        depthwise Conv2d -> LayerNorm (channel-last) -> Linear (expand)
-        -> GELU -> Dropout -> Linear (project) -> DropPath -> + residual
-
-    Args:
-        dim: Number of input/output channels.
-        kernel_size: Spatial kernel size for the depthwise convolution.
-        expansion: Channel expansion ratio for the inverted bottleneck.
-        dropout: Dropout probability after the GELU activation.
-        drop_path: DropPath (stochastic depth) probability.
+        in_channels: Number of input channels.
+        out_channels: Number of output channels.
+        num_blocks: Number of ConvNeXt blocks in this level.
+        drop_path: Drop path rate for stochastic depth.
     """
 
     def __init__(
         self,
-        dim: int,
-        kernel_size: int = 5,
-        expansion: int = 4,
-        dropout: float = 0.125,
+        in_channels: int,
+        out_channels: int,
+        num_blocks: int = 2,
         drop_path: float = 0.0,
     ) -> None:
         super().__init__()
-        hidden_dim = dim * expansion
-
-        self.dwconv = nn.Conv2d(
-            dim, dim, kernel_size=kernel_size, padding=kernel_size // 2, groups=dim,
+        self.downsample = nn.Sequential(
+            nn.Conv2d(in_channels, out_channels, kernel_size=2, stride=2),
+            nn.GroupNorm(1, out_channels),
         )
-        self.norm = nn.LayerNorm(dim)
-        self.pwconv1 = nn.Linear(dim, hidden_dim)
-        self.act = nn.GELU()
-        self.dropout = nn.Dropout(dropout)
-        self.pwconv2 = nn.Linear(hidden_dim, dim)
-        self.drop_path = DropPath(drop_path) if drop_path > 0.0 else nn.Identity()
+        self.blocks = nn.Sequential(
+            *[ConvNeXtBlock(out_channels, drop_path=drop_path) for _ in range(num_blocks)]
+        )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass with residual connection.
+    def forward(self, x: Tensor) -> Tensor:
+        """Downsample and process through ConvNeXt blocks.
 
         Args:
-            x: Input tensor of shape ``(B, C, H, W)``.
+            x: Input tensor of shape ``(B, C_in, H, W)``.
 
         Returns:
-            Output tensor of the same shape.
+            Output tensor of shape ``(B, C_out, H/2, W/2)``.
         """
-        residual = x
+        x = self.downsample(x)
+        return self.blocks(x)
 
-        # Depthwise convolution
-        out = self.dwconv(x)
 
-        # Channel-last LayerNorm: (B,C,H,W) -> (B,H,W,C) -> LN -> (B,C,H,W)
-        out = out.permute(0, 2, 3, 1)
-        out = self.norm(out)
+class DecoderLevel(nn.Module):
+    """Decoder level consisting of an upsampling layer followed by ConvNeXt blocks.
 
-        # Inverted bottleneck MLP
-        out = self.pwconv1(out)
-        out = self.act(out)
-        out = self.dropout(out)
-        out = self.pwconv2(out)
+    Args:
+        in_channels: Number of input channels (including skip connection).
+        out_channels: Number of output channels.
+        num_blocks: Number of ConvNeXt blocks in this level.
+        drop_path: Drop path rate for stochastic depth.
+    """
 
-        # Back to channels-first
-        out = out.permute(0, 3, 1, 2)
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        num_blocks: int = 2,
+        drop_path: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.upsample = nn.Sequential(
+            nn.ConvTranspose2d(in_channels, out_channels, kernel_size=2, stride=2),
+            nn.GroupNorm(1, out_channels),
+        )
+        self.blocks = nn.Sequential(
+            *[ConvNeXtBlock(out_channels, drop_path=drop_path) for _ in range(num_blocks)]
+        )
 
-        out = self.drop_path(out)
-        return out + residual
+    def forward(self, x: Tensor) -> Tensor:
+        """Upsample and process through ConvNeXt blocks.
+
+        Args:
+            x: Input tensor of shape ``(B, C_in, H, W)``.
+
+        Returns:
+            Output tensor of shape ``(B, C_out, 2*H, 2*W)``.
+        """
+        x = self.upsample(x)
+        return self.blocks(x)
+
+
+class AsymmetricUNet(nn.Module):
+    """Asymmetric U-Net using ConvNeXt blocks.
+
+    Args:
+        in_channels: Number of input channels.
+        out_channels: Number of output channels.
+        base_dim: Base number of channels for the first encoder level.
+        num_levels: Number of encoder/decoder levels.
+        drop_path: Drop path rate for stochastic depth.
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        base_dim: int = 64,
+        num_levels: int = 4,
+        drop_path: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.stem = nn.Sequential(
+            nn.Conv2d(in_channels, base_dim, kernel_size=3, padding=1),
+            nn.GroupNorm(1, base_dim),
+        )
+
+        dims = [base_dim * (2**i) for i in range(num_levels)]
+
+        self.encoders = nn.ModuleList()
+        for i in range(num_levels - 1):
+            self.encoders.append(EncoderLevel(dims[i], dims[i + 1], drop_path=drop_path))
+
+        self.decoders = nn.ModuleList()
+        for i in range(num_levels - 2, -1, -1):
+            self.decoders.append(DecoderLevel(dims[i + 1], dims[i], drop_path=drop_path))
+
+        self.head = nn.Conv2d(base_dim, out_channels, kernel_size=1)
+
+    def forward(self, x: Tensor) -> Tensor:
+        """Process input through the asymmetric U-Net.
+
+        Args:
+            x: Input tensor of shape ``(B, C_in, H, W)``.
+
+        Returns:
+            Output tensor of shape ``(B, C_out, H, W)``.
+        """
+        x = self.stem(x)
+        for encoder in self.encoders:
+            x = encoder(x)
+
+        for decoder in self.decoders:
+            x = decoder(x)
+
+        return self.head(x)
